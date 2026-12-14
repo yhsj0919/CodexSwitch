@@ -1,0 +1,10 @@
+# AppId 唯一标识此应用，勿与其他安装包共用。
+app_id: 33260BD7-9F47-405E-ADB2-B209E2032647
+publisher: CodexSwitch
+display_name: Codex Switch
+create_desktop_icon: true
+# 安装程序与快捷方式图标（相对项目根目录）
+setup_icon_file: windows\runner\resources\app_icon.ico
+locales:
+  - zh
+  - en

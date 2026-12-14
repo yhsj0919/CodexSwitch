@@ -1,0 +1,11 @@
+output: dist/
+releases:
+  - name: windows-exe
+    jobs:
+      - name: exe
+        package:
+          platform: windows
+          target: exe
+          build_args:
+            # 需要时可改为 true 做混淆；混淆要同时提供 --split-debug-info
+            # obfuscate: false
