@@ -23,15 +23,25 @@ class AccountIdentity {
   final DateTime? subscriptionUntil;
 
   /// 用于判断“是否已收录同一账号”。
+  ///
+  /// Team 下多个成员共享同一个 [accountId]（工作区），必须优先用 [userId]
+  /// 区分；同一用户挂在不同工作区时再用 accountId 拆开。
   String get fingerprint {
-    if (accountId != null && accountId!.isNotEmpty) {
-      return 'acct:$accountId';
+    final uid = userId?.trim();
+    final aid = accountId?.trim();
+    final hasUser = uid != null && uid.isNotEmpty;
+    final hasAcct = aid != null && aid.isNotEmpty;
+    if (hasUser && hasAcct) {
+      return 'user:$uid|acct:$aid';
     }
-    if (userId != null && userId!.isNotEmpty) {
-      return 'user:$userId';
+    if (hasUser) {
+      return 'user:$uid';
     }
     if (email != null && email!.isNotEmpty) {
       return 'email:${email!.toLowerCase()}';
+    }
+    if (hasAcct) {
+      return 'acct:$aid';
     }
     return 'unknown';
   }
@@ -61,7 +71,10 @@ class AccountIdentity {
       name: idClaims?['name'] as String?,
       userId: idAuth?['user_id'] as String? ??
           idAuth?['chatgpt_user_id'] as String? ??
-          accessAuth?['user_id'] as String?,
+          accessAuth?['user_id'] as String? ??
+          accessAuth?['chatgpt_user_id'] as String? ??
+          idClaims?['sub'] as String? ??
+          accessClaims?['sub'] as String?,
       accountId: auth.accountId ??
           idAuth?['chatgpt_account_id'] as String? ??
           accessAuth?['chatgpt_account_id'] as String?,

@@ -14,7 +14,9 @@ void main() {
       'tokens': {
         'id_token': _fakeJwt({
           'email': 'a@example.com',
+          'sub': 'user-1',
           'https://api.openai.com/auth': {
+            'user_id': 'user-1',
             'chatgpt_account_id': 'acct-1',
             'chatgpt_plan_type': 'plus',
             'chatgpt_subscription_active_until': '2026-12-31T00:00:00Z',
@@ -22,6 +24,7 @@ void main() {
         }),
         'access_token': _fakeJwt({
           'https://api.openai.com/auth': {
+            'user_id': 'user-1',
             'chatgpt_account_id': 'acct-1',
             'chatgpt_plan_type': 'plus',
           },
@@ -34,8 +37,9 @@ void main() {
 
     expect(auth.accountId, 'acct-1');
     expect(auth.identity.email, 'a@example.com');
+    expect(auth.identity.userId, 'user-1');
     expect(auth.identity.planType, 'plus');
-    expect(auth.identity.fingerprint, 'acct:acct-1');
+    expect(auth.identity.fingerprint, 'user:user-1|acct:acct-1');
   });
 
   test('UsageInfo parses windows and reset credits', () {
@@ -67,10 +71,36 @@ void main() {
     expect(usage.resetCreditsAvailable, 2);
   });
 
-  test('AccountIdentity fingerprints prefer account id', () {
-    const a = AccountIdentity(accountId: 'x', email: 'a@b.c');
-    const b = AccountIdentity(accountId: 'x', email: 'other@b.c');
+  test('AccountIdentity fingerprints distinguish team members', () {
+    const a = AccountIdentity(
+      userId: 'u1',
+      accountId: 'team-1',
+      email: 'a@b.c',
+    );
+    const b = AccountIdentity(
+      userId: 'u2',
+      accountId: 'team-1',
+      email: 'other@b.c',
+    );
+    expect(a.fingerprint, isNot(b.fingerprint));
+    expect(a.fingerprint, 'user:u1|acct:team-1');
+    expect(b.fingerprint, 'user:u2|acct:team-1');
+  });
+
+  test('AccountIdentity fingerprints keep same user+workspace together', () {
+    const a = AccountIdentity(userId: 'u1', accountId: 'team-1', email: 'a@b.c');
+    const b = AccountIdentity(
+      userId: 'u1',
+      accountId: 'team-1',
+      email: 'other@b.c',
+    );
     expect(a.fingerprint, b.fingerprint);
+  });
+
+  test('AccountIdentity fingerprints split same user across workspaces', () {
+    const personal = AccountIdentity(userId: 'u1', accountId: 'personal');
+    const team = AccountIdentity(userId: 'u1', accountId: 'team-1');
+    expect(personal.fingerprint, isNot(team.fingerprint));
   });
 }
 
