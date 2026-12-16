@@ -2,6 +2,7 @@ import '../models/auth_payload.dart';
 import '../models/account_identity.dart';
 import '../models/usage_info.dart';
 import 'auth_file_service.dart';
+import 'rotated_tokens.dart';
 import 'usage_alert_service.dart';
 import 'usage_api.dart';
 
@@ -36,10 +37,19 @@ class AccountRepository {
 
   List<AccountProfile> _accounts = [];
   String? activeFingerprint;
+  Future<void> _tail = Future<void>.value();
 
   List<AccountProfile> get accounts => List.unmodifiable(_accounts);
 
-  Future<void> load() async {
+  Future<T> _synchronized<T>(Future<T> Function() action) {
+    final result = _tail.then((_) => action());
+    _tail = result.then((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
+  Future<void> load() => _synchronized(_load);
+
+  Future<void> _load() async {
     await _authFiles.ensureSwitchDir();
     final raw = await _store.loadRaw();
     _accounts = raw.map(AccountProfile.fromJson).toList();
@@ -83,6 +93,16 @@ class AccountRepository {
     required AuthPayload auth,
     required String name,
     bool forceUpdate = true,
+  }) {
+    return _synchronized(
+      () => _upsertFromAuth(auth: auth, name: name, forceUpdate: forceUpdate),
+    );
+  }
+
+  Future<AccountProfile> _upsertFromAuth({
+    required AuthPayload auth,
+    required String name,
+    bool forceUpdate = true,
   }) async {
     final existing = findByIdentity(auth.identity);
     if (existing != null) {
@@ -109,7 +129,11 @@ class AccountRepository {
     return created;
   }
 
-  Future<void> rename(String id, String name) async {
+  Future<void> rename(String id, String name) {
+    return _synchronized(() => _rename(id, name));
+  }
+
+  Future<void> _rename(String id, String name) async {
     final index = _accounts.indexWhere((e) => e.id == id);
     if (index < 0) return;
     _accounts = [
@@ -120,7 +144,9 @@ class AccountRepository {
     await persist();
   }
 
-  Future<void> remove(String id) async {
+  Future<void> remove(String id) => _synchronized(() => _remove(id));
+
+  Future<void> _remove(String id) async {
     _accounts = _accounts.where((e) => e.id != id).toList();
     await persist();
   }
@@ -128,7 +154,11 @@ class AccountRepository {
   Future<List<String>> detectRunningClients() =>
       _authFiles.detectRunningCodexClients();
 
-  Future<void> switchTo(AccountProfile profile) async {
+  Future<void> switchTo(AccountProfile profile) {
+    return _synchronized(() => _switchTo(profile));
+  }
+
+  Future<void> _switchTo(AccountProfile profile) async {
     await _authFiles.backupCurrentBeforeSwitch();
     // 切换前若当前登录未收录，自动备份到档案（可选增强：调用方处理）
     await _authFiles.writeCurrent(profile.auth);
@@ -136,7 +166,11 @@ class AccountRepository {
   }
 
   /// 若当前磁盘凭证比档案更新且同账号，回写档案。
-  Future<AccountProfile?> autoSyncCurrentIfKnown() async {
+  Future<AccountProfile?> autoSyncCurrentIfKnown() {
+    return _synchronized(_autoSyncCurrentIfKnown);
+  }
+
+  Future<AccountProfile?> _autoSyncCurrentIfKnown() async {
     final current = await _authFiles.readCurrent();
     if (current == null) return null;
     final existing = findByIdentity(current.identity);
@@ -149,31 +183,37 @@ class AccountRepository {
 
     if (!shouldUpdate) return existing;
 
-    final updated = existing.copyWith(
-      auth: current,
-      updatedAt: DateTime.now().toUtc(),
+    _accounts = applyRotatedRefresh(
+      accounts: _accounts,
+      originId: existing.id,
+      refreshed: current,
     );
-    _replace(updated);
     await persist();
-    return updated;
+    return _findById(existing.id) ?? existing.copyWith(auth: current);
   }
 
-  Future<AccountProfile> refreshUsage(AccountProfile profile) async {
-    final previous = profile.lastUsage == null
+  Future<AccountProfile> refreshUsage(AccountProfile profile) {
+    return _synchronized(() => _refreshUsage(profile));
+  }
+
+  Future<AccountProfile> _refreshUsage(AccountProfile profile) async {
+    final current = await _adoptNewerDiskAuth(profile);
+    final previous = current.lastUsage == null
         ? null
-        : UsageInfo.fromJson(profile.lastUsage!);
+        : UsageInfo.fromJson(current.lastUsage!);
+    final oldRefresh = current.auth.refreshToken ?? '';
     try {
-      final result = await _usageApi.fetchUsage(profile.auth);
-      var next = profile;
+      final result = await _usageApi.fetchUsage(
+        current.auth,
+        onRefreshed: (next) => _commitRefresh(current.id, next),
+      );
+      final base = _findById(current.id) ?? current;
+      var next = base;
       if (result.refreshedAuth != null) {
         next = next.copyWith(
           auth: result.refreshedAuth,
           updatedAt: DateTime.now().toUtc(),
         );
-        // 若该账号正是当前登录，同步写回 auth.json
-        if (isActive(profile)) {
-          await _authFiles.writeCurrent(result.refreshedAuth!);
-        }
       }
       next = next.copyWith(
         lastUsage: result.usage.raw,
@@ -184,6 +224,9 @@ class AccountRepository {
       );
       _replace(next);
       await persist();
+      if (result.refreshedAuth != null && isActive(next)) {
+        await _writeBackIfSameSeat(next.auth);
+      }
       try {
         await alerts?.evaluate(
           profile: next,
@@ -195,52 +238,139 @@ class AccountRepository {
       }
       return next;
     } catch (e) {
-      final failed = profile.copyWith(
+      var latest = _findById(current.id) ?? current;
+      if (e is UsageApiException && e.refreshedAuth != null) {
+        latest = latest.copyWith(
+          auth: e.refreshedAuth,
+          updatedAt: DateTime.now().toUtc(),
+        );
+        _accounts = applyRotatedRefresh(
+          accounts: _accounts,
+          originId: current.id,
+          refreshed: e.refreshedAuth!,
+        );
+        latest = _findById(current.id) ?? latest;
+      }
+      final failed = latest.copyWith(
         lastUsageError: e.toString(),
         lastUsageAt: DateTime.now().toUtc(),
       );
       _replace(failed);
       await persist();
+      if (failed.auth.refreshToken != oldRefresh && isActive(failed)) {
+        await _writeBackIfSameSeat(failed.auth);
+      }
       rethrow;
     }
   }
 
   Future<void> refreshAllUsage({
     void Function(int done, int total)? onProgress,
+  }) {
+    return _synchronized(() => _refreshAllUsage(onProgress: onProgress));
+  }
+
+  Future<void> _refreshAllUsage({
+    void Function(int done, int total)? onProgress,
   }) async {
-    final total = _accounts.length;
-    for (var i = 0; i < _accounts.length; i++) {
-      try {
-        await refreshUsage(_accounts[i]);
-      } catch (_) {
-        // 单个失败已写入 lastUsageError
+    final ids = _accounts.map((e) => e.id).toList();
+    final total = ids.length;
+    for (var i = 0; i < ids.length; i++) {
+      final profile = _findById(ids[i]);
+      if (profile != null) {
+        try {
+          await _refreshUsage(profile);
+        } catch (_) {
+          // 单个失败已写入 lastUsageError
+        }
       }
       onProgress?.call(i + 1, total);
     }
   }
 
   /// 为即将过期的账号静默续期 access_token；返回成功续期数量。
-  Future<int> renewExpiringTokens() async {
+  Future<int> renewExpiringTokens() => _synchronized(_renewExpiringTokens);
+
+  Future<int> _renewExpiringTokens() async {
     var renewed = 0;
-    for (final profile in List<AccountProfile>.from(_accounts)) {
+    final ids = _accounts.map((e) => e.id).toList();
+    for (final id in ids) {
+      final profile = _findById(id);
+      if (profile == null) continue;
       try {
-        final fresh = await _usageApi.ensureFreshTokens(profile.auth);
+        final current = await _adoptNewerDiskAuth(profile);
+        final fresh = await _usageApi.ensureFreshTokens(current.auth);
         if (fresh == null) continue;
-        final next = profile.copyWith(
-          auth: fresh,
-          updatedAt: DateTime.now().toUtc(),
-        );
-        _replace(next);
-        if (isActive(profile)) {
-          await _authFiles.writeCurrent(fresh);
-        }
+        await _commitRefresh(current.id, fresh);
         renewed++;
       } catch (_) {
         // 单个续期失败不影响其他账号；下次周期再试。
       }
     }
-    if (renewed > 0) await persist();
     return renewed;
+  }
+
+  Future<void> _commitRefresh(
+    String originId,
+    AuthPayload refreshed,
+  ) async {
+    _accounts = applyRotatedRefresh(
+      accounts: _accounts,
+      originId: originId,
+      refreshed: refreshed,
+    );
+    await persist();
+    final origin = _findById(originId);
+    if (origin != null && isActive(origin)) {
+      await _writeBackIfSameSeat(origin.auth);
+    }
+  }
+
+  /// 当前登录若已被 Codex 轮换过，采用磁盘上更新的凭证，避免再用废 refresh_token。
+  Future<AccountProfile> _adoptNewerDiskAuth(AccountProfile profile) async {
+    await syncActiveMarker();
+    final latest = _findById(profile.id) ?? profile;
+    if (!isActive(latest)) return latest;
+    final disk = await _authFiles.readCurrent();
+    if (disk == null) return latest;
+    if (disk.identity.fingerprint != latest.identity.fingerprint) {
+      return latest;
+    }
+    final diskRefresh = disk.lastRefresh;
+    final savedRefresh = latest.auth.lastRefresh;
+    final diskIsNewer = diskRefresh != null &&
+        (savedRefresh == null || diskRefresh.isAfter(savedRefresh));
+    if (!diskIsNewer) {
+      final diskRt = disk.refreshToken;
+      final savedRt = latest.auth.refreshToken;
+      if (savedRt != null &&
+          savedRt.isNotEmpty &&
+          diskRt != savedRt) {
+        await _writeBackIfSameSeat(latest.auth);
+      }
+      return latest;
+    }
+    _accounts = applyRotatedRefresh(
+      accounts: _accounts,
+      originId: latest.id,
+      refreshed: disk,
+    );
+    await persist();
+    return _findById(latest.id) ?? latest.copyWith(auth: disk);
+  }
+
+  Future<void> _writeBackIfSameSeat(AuthPayload auth) async {
+    final disk = await _authFiles.readCurrent();
+    if (disk == null) return;
+    if (disk.identity.fingerprint != auth.identity.fingerprint) return;
+    await _authFiles.writeCurrent(auth);
+  }
+
+  AccountProfile? _findById(String id) {
+    for (final account in _accounts) {
+      if (account.id == id) return account;
+    }
+    return null;
   }
 
   UsageInfo? usageOf(AccountProfile profile) {

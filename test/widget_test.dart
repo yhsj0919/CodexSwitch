@@ -39,7 +39,10 @@ void main() {
     expect(auth.identity.email, 'a@example.com');
     expect(auth.identity.userId, 'user-1');
     expect(auth.identity.planType, 'plus');
-    expect(auth.identity.fingerprint, 'user:user-1|acct:acct-1');
+    expect(
+      auth.identity.fingerprint,
+      'user:user-1|acct:acct-1|email:a@example.com',
+    );
   });
 
   test('UsageInfo parses windows and reset credits', () {
@@ -83,24 +86,121 @@ void main() {
       email: 'other@b.c',
     );
     expect(a.fingerprint, isNot(b.fingerprint));
-    expect(a.fingerprint, 'user:u1|acct:team-1');
-    expect(b.fingerprint, 'user:u2|acct:team-1');
+    expect(a.fingerprint, 'user:u1|acct:team-1|email:a@b.c');
+    expect(b.fingerprint, 'user:u2|acct:team-1|email:other@b.c');
   });
 
-  test('AccountIdentity fingerprints keep same user+workspace together', () {
+  test('same workspace and user stay one account only when email matches', () {
     const a = AccountIdentity(userId: 'u1', accountId: 'team-1', email: 'a@b.c');
-    const b = AccountIdentity(
+    const b = AccountIdentity(userId: 'u1', accountId: 'team-1', email: 'a@b.c');
+    const other = AccountIdentity(
       userId: 'u1',
       accountId: 'team-1',
       email: 'other@b.c',
     );
     expect(a.fingerprint, b.fingerprint);
+    expect(a.fingerprint, isNot(other.fingerprint));
   });
 
   test('AccountIdentity fingerprints split same user across workspaces', () {
     const personal = AccountIdentity(userId: 'u1', accountId: 'personal');
     const team = AccountIdentity(userId: 'u1', accountId: 'team-1');
     expect(personal.fingerprint, isNot(team.fingerprint));
+  });
+
+  test('team seats stay distinct when user id collides', () {
+    final a = _teamAuth(seat: 'seat-a', user: 'shared-user');
+    final b = _teamAuth(seat: 'seat-b', user: 'shared-user');
+    expect(a.identity.accountId, b.identity.accountId);
+    expect(a.identity.fingerprint, isNot(b.identity.fingerprint));
+    expect(
+      a.identity.fingerprint,
+      'seat:seat-a|user:shared-user|acct:team-1|email:seat-a@example.com',
+    );
+    expect(
+      b.identity.fingerprint,
+      'seat:seat-b|user:shared-user|acct:team-1|email:seat-b@example.com',
+    );
+  });
+
+  test('string-encoded auth claim still yields the seat', () {
+    final auth = AuthPayload.fromJson({
+      'tokens': {
+        'id_token': _fakeJwt({
+          'email': 'seat@example.com',
+          'https://api.openai.com/auth': jsonEncode({
+            'user_id': 'user-9',
+            'chatgpt_account_user_id': 'seat-9',
+            'chatgpt_account_id': 'team-9',
+          }),
+        }),
+        'access_token': _fakeJwt({
+          'https://api.openai.com/auth': jsonEncode({
+            'chatgpt_account_user_id': 'seat-9',
+            'chatgpt_account_id': 'team-9',
+          }),
+        }),
+        'refresh_token': 'refresh',
+        'account_id': 'team-9',
+      },
+    });
+    expect(auth.identity.userId, 'user-9');
+    expect(auth.identity.accountUserId, 'seat-9');
+    expect(
+      auth.identity.fingerprint,
+      'seat:seat-9|user:user-9|acct:team-9|email:seat@example.com',
+    );
+  });
+
+  test('unknown expiry does not force a refresh', () {
+    final auth = AuthPayload.fromJson({
+      'tokens': {
+        'access_token': _fakeJwt({'sub': 'user-1'}),
+        'refresh_token': 'refresh',
+      },
+    });
+    expect(auth.accessTokenExpiresAt, isNull);
+    expect(auth.needsTokenRefresh(), isFalse);
+  });
+
+  test('copyWithUpdatedTokens keeps id_token and account_id', () {
+    final auth = _teamAuth(seat: 'seat-a', user: 'user-a');
+    final next = auth.copyWithUpdatedTokens(
+      accessToken: _fakeJwt({
+        'https://api.openai.com/auth': {
+          'chatgpt_account_user_id': 'seat-a',
+          'chatgpt_account_id': 'team-1',
+        },
+      }),
+      refreshToken: 'rt-new',
+    );
+    expect(next.idToken, auth.idToken);
+    expect(next.accountId, 'team-1');
+    expect(next.refreshToken, 'rt-new');
+  });
+}
+
+AuthPayload _teamAuth({required String seat, required String user}) {
+  return AuthPayload.fromJson({
+    'tokens': {
+      'id_token': _fakeJwt({
+        'email': '$seat@example.com',
+        'https://api.openai.com/auth': {
+          'user_id': user,
+          'chatgpt_account_user_id': seat,
+          'chatgpt_account_id': 'team-1',
+        },
+      }),
+      'access_token': _fakeJwt({
+        'https://api.openai.com/auth': {
+          'user_id': user,
+          'chatgpt_account_user_id': seat,
+          'chatgpt_account_id': 'team-1',
+        },
+      }),
+      'refresh_token': 'rt-shared',
+      'account_id': 'team-1',
+    },
   });
 }
 

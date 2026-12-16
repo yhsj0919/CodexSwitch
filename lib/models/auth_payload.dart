@@ -69,17 +69,15 @@ class AuthPayload {
   }
 
   /// 是否已过期，或将在 [within] 内过期（默认提前 15 分钟续期）。
+  ///
+  /// 读不到 `exp` 时不主动刷新。导入的 Team 席位经常没有可靠的过期时间，
+  /// 抢先轮换会把还有效的 refresh_token 换成新的；若这次结果没落盘，
+  /// 旧 token 会在服务端失效，之后只能 401。
   bool needsTokenRefresh({
     Duration within = const Duration(minutes: 15),
   }) {
     final exp = accessTokenExpiresAt;
-    if (exp == null) {
-      // 无法判断过期时，若从未刷新过或距上次刷新超过 45 分钟，也尝试续期。
-      final last = lastRefresh;
-      if (last == null) return true;
-      return DateTime.now().toUtc().difference(last) >
-          const Duration(minutes: 45);
-    }
+    if (exp == null) return false;
     return !exp.isAfter(DateTime.now().toUtc().add(within));
   }
 
@@ -101,14 +99,16 @@ class AuthPayload {
 
   AuthPayload copyWithUpdatedTokens({
     required String accessToken,
-    required String idToken,
+    String? idToken,
     String? refreshToken,
     DateTime? lastRefresh,
   }) {
     final nextTokens = Map<String, dynamic>.from(tokens)
-      ..['access_token'] = accessToken
-      ..['id_token'] = idToken;
-    if (refreshToken != null) {
+      ..['access_token'] = accessToken;
+    if (idToken != null && idToken.isNotEmpty) {
+      nextTokens['id_token'] = idToken;
+    }
+    if (refreshToken != null && refreshToken.isNotEmpty) {
       nextTokens['refresh_token'] = refreshToken;
     }
     final nextRaw = Map<String, dynamic>.from(raw)
